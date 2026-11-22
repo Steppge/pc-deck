@@ -16,6 +16,7 @@ import threading
 import time
 
 import iconextract
+from paths import POWERSHELL
 
 log = logging.getLogger("pcdeck")
 
@@ -201,7 +202,7 @@ foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) {
 def _folder(path, action):
     """Explorer-Fenster/-Tabs mit genau diesem Ordner: action "find" (Fensterliste) oder "close"."""
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", _FOLDER_SCRIPT], capture_output=True,
+        out = subprocess.run([POWERSHELL, "-NoProfile", "-Command", _FOLDER_SCRIPT], capture_output=True,
                              timeout=15, env=dict(os.environ, PCDECK_DIR=path, PCDECK_ACTION=action),
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         return sorted({int(x) for x in out.decode("ascii", "ignore").split() if x.strip().isdigit()})
@@ -742,7 +743,7 @@ def foreground_folder():
             return _fg_cache["folder"]
     folder = None
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", _EXPLORER_PATH_SCRIPT], capture_output=True,
+        out = subprocess.run([POWERSHELL, "-NoProfile", "-Command", _EXPLORER_PATH_SCRIPT], capture_output=True,
                              timeout=10, env=dict(os.environ, PCDECK_HWND=str(hwnd)),
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         folder = out.decode("utf-8", "ignore").strip() or None

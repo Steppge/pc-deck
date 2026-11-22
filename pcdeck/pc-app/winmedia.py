@@ -14,6 +14,9 @@ import logging
 import os
 import subprocess
 import threading
+import time
+
+from paths import POWERSHELL
 
 log = logging.getLogger("pcdeck")
 
@@ -91,19 +94,30 @@ def _reader(proc):
     log.info("Medien-Hilfsprogramm beendet")
 
 
+_retry_at = 0.0         # vorher nicht neu starten (höchstens einmal pro Minute, auch wenn es gleich wieder endet)
+_fail_logged = False    # Startfehler nur einmal ins Log
+
+
 def _start():
-    global _proc
+    global _proc, _retry_at, _fail_logged
     if _proc and _proc.poll() is None:
         return
+    now = time.monotonic()
+    if now < _retry_at:
+        return
+    _retry_at = now + 60.0
     try:
-        _proc = subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", _SCRIPT],
+        _proc = subprocess.Popen([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", _SCRIPT],
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                  env=dict(os.environ, PCDECK_PID=str(os.getpid())),
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         threading.Thread(target=_reader, args=(_proc,), daemon=True).start()
         log.info("Medien-Hilfsprogramm gestartet")
+        _fail_logged = False
     except OSError as e:
-        log.error("Medien-Hilfsprogramm konnte nicht starten: %s", e)
+        if not _fail_logged:
+            log.error("Medien-Hilfsprogramm konnte nicht starten: %s – neuer Versuch jede Minute", e)
+            _fail_logged = True
 
 
 @atexit.register

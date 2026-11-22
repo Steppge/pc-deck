@@ -55,6 +55,8 @@ def migrate_legacy():
 MAX_PAGES = 8          # Decks mit älterer Firmware (und Big-Deck)
 MAX_PAGES_NEW = 16     # ab Firmware FW_MANY_PAGES
 FW_MANY_PAGES = 39
+FW_TAPXY = 41  # ab hier meldet das Deck nach TAPXY 1 den Tipp-Ort in der Kachel (PRESS p i x y)
+FW_CORNERS = 42  # ab hier zeichnet das Deck Eck-Knöpfe (TILE/TSET mit Bit 1 im Icon-Feld)
 COLS_RANGE = (2, 5)
 ROWS_RANGE = (1, 3)
 # Big-Deck (9"-Display mit ESP32-P4, 1024x600, Firmware im grblHAL-Display): größeres Raster, Lautstärke-Regler,
@@ -788,9 +790,25 @@ class DeckLink(threading.Thread):
         return True
 
     @staticmethod
-    def _tile_map(cfg, tiles):
+    def _tile_map(cfg, tiles, corners=frozenset()):
         grid = (cfg["cols"], cfg["rows"], len(cfg["pages"]))
-        return grid, {(p, i): (label, hashlib.md5(raw).hexdigest() if raw else "") for p, i, label, raw in tiles}
+        return grid, {(p, i): (label, hashlib.md5(raw).hexdigest() if raw else "", (p, i) in corners)
+                      for p, i, label, raw in tiles}
+
+    def _corner_slots(self, cfg):
+        """Plätze, deren Kachel Eck-Knöpfe hat (z. B. Sound), ab FW 42 – sonst leer."""
+        if self.fw < FW_CORNERS:
+            return frozenset()
+        return frozenset((p, i) for p, page in enumerate(cfg["pages"]) for i, t in enumerate(page)
+                         if t and getattr(plugin_api.get(t), "corners", False))
+
+    def _deck_digest(self, digest):
+        """Prüfsumme fürs Deck: ab FW 42 mit Kennung, damit nach dem Firmware-Update die Eck-Knöpfe ankommen."""
+        return digest[:15] + "c" if self.fw >= FW_CORNERS else digest
+
+    @staticmethod
+    def _flag(raw, corner):
+        return (1 if raw else 0) | (2 if corner else 0)  # Bit 1 = Eck-Knöpfe (ab FW 42, ältere sehen nur "Icon")
 
     def _send_icon(self, p, i, raw):
         z = iconextract.pack_icon(raw) if self.fw >= 22 else None
@@ -813,7 +831,8 @@ class DeckLink(threading.Thread):
         False = geht nicht, dann alles neu."""
         if self.fw < 28 or self.on_deck is None:
             return False
-        grid, new = self._tile_map(cfg, tiles)
+        corners = self._corner_slots(cfg)
+        grid, new = self._tile_map(cfg, tiles, corners)
         old_grid, old = self.on_deck
         if grid != old_grid:
             return False
@@ -823,10 +842,10 @@ class DeckLink(threading.Thread):
         for p, i in gone:
             self._cmd(f"TDEL {p} {i}")
         for p, i in changed:
-            label, icon = new[(p, i)]
-            if icon and old.get((p, i), ("", ""))[1] != icon:
+            label, icon, corner = new[(p, i)]
+            if icon and old.get((p, i), ("", "", False))[1] != icon:
                 self._send_icon(p, i, raws[(p, i)])
-            self._cmd(f"TSET {p} {i} {1 if icon else 0} {label}")
+            self._cmd(f"TSET {p} {i} {self._flag(icon, corner)} {label}")
         for k in gone + changed:
             self.live_sent.pop(k, None)  # Deck hat die Kachel neu gezeichnet
             self.live_view.pop(k, None)  # Abbild in der App: alter Live-Inhalt gehört nicht mehr hierher
@@ -842,22 +861,24 @@ class DeckLink(threading.Thread):
     def _sync(self, force):
         cfg = self.manager.config.deck_view(self.deck_id)
         tiles, digest = build_payload(cfg)
+        digest = self._deck_digest(digest)
+        corners = self._corner_slots(cfg)
         if not force and digest == self.deck_hash:
             if self.on_deck is None:  # Deck hat genau diesen Stand: ab jetzt einzeln ändern
-                self.on_deck = self._tile_map(cfg, tiles)
+                self.on_deck = self._tile_map(cfg, tiles, corners)
             return
         if not force and self._sync_changed(cfg, tiles, digest):
             return
         self.manager.notify(f"{cfg['name']}: übertrage {len(tiles)} Kacheln ...")
         self._cmd(f"BEGIN {cfg['cols']} {cfg['rows']} {len(cfg['pages'])} {digest}")
         for p, i, label, raw in tiles:
-            self._cmd(f"TILE {p} {i} {1 if raw else 0} {label}")
+            self._cmd(f"TILE {p} {i} {self._flag(raw, (p, i) in corners)} {label}")
             if raw:
                 self._send_icon(p, i, raw)
         self._cmd("END", timeout=10)
         self._cmd(f"BRI {int(cfg.get('brightness', 200))}")
         self.deck_hash = digest
-        self.on_deck = self._tile_map(cfg, tiles)
+        self.on_deck = self._tile_map(cfg, tiles, corners)
         if self.fw < 28 or self.visible_page >= len(cfg["pages"]):  # ab FW 28 bleibt das Deck auf seiner Seite
             self.visible_page = 0  # END zeigt Seite 0
             self.manual_page = 0
@@ -1324,16 +1345,19 @@ class DeckLink(threading.Thread):
                 return
         elif line.startswith(("PRESS ", "LONG ")):
             long = line.startswith("LONG ")
+            parts = line.split()
             try:
-                _, p, i = line.split()
+                p, i = parts[1], parts[2]
                 tile = self.manager.config.tile(self.deck_id, int(p), int(i))
-            except ValueError:
+                pos = (int(parts[3]), int(parts[4])) if len(parts) >= 5 else None  # Tipp-Ort in % (ab FW 41)
+            except (ValueError, IndexError):
                 return
             if not tile and not long and self.ghost and self.ghost[:2] == (int(p), int(i)):
                 self._add_from_plus(int(p), int(i))
                 return
             if tile:
                 ctx = plugin_api.PressContext(self.deck_id, int(p), int(i), self)
+                ctx.pos = pos
                 threading.Thread(target=self._press, args=(tile, ctx, long), daemon=True).start()
 
     VOL_INTERVAL = 0.3  # so oft die Windows-Lautstärke fürs Big-Deck prüfen
@@ -1463,6 +1487,8 @@ class DeckLink(threading.Thread):
             self._send_titles()
             self._send_name()
             self._send_options()
+            if self.fw >= FW_TAPXY:
+                self._cmd("TAPXY 1")  # PRESS mit Tipp-Ort in der Kachel (Ecken der Sound-Kachel)
             self._send_printer_safe()
             self._firmware_hint()
             self._wifi_diag()

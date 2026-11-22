@@ -47,7 +47,7 @@
 #ifndef LOGO_TM
 #define LOGO_TM 0
 #endif
-#define FW_VERSION "40"  // 2 = Live-Kacheln (UPD, SHOW), 3 = langer Tipper (LONG), 4 = PING/Status,
+#define FW_VERSION "42"  // 2 = Live-Kacheln (UPD, SHOW), 3 = langer Tipper (LONG), 4 = PING/Status,
                         // 5 = flimmerfreies Zeichnen (Seite im PSRAM), 6 = Plus-Kachel (CLR, leere Plätze),
                         // 7 = Löschen per Sicherheitsabfrage (DEL), 8 = Design (Startbild, Seitenbild, Glas-Kacheln),
                         // 9 = ohne Verbindung zur PC-App nur das Logo, 10 = Drehgeber (ROT, KNOB, KNOBLONG),
@@ -80,6 +80,8 @@
                         // 38 = Drucker ohne PC-App (PRINTER, nur Deck 2): langer Tipper aufs Ruhebild
                         // 39 = bis zu 16 Seiten (vorher 8)
                         // 40 = Kachel am Deck verschieben: 0,6 s halten, ziehen, loslassen (MOVE)
+                        // 41 = PRESS mit Tipp-Ort in der Kachel (TAPXY), z. B. für die Ecken der Sound-Kachel
+                        // 42 = Eck-Knöpfe: Bit 1 im Icon-Feld von TILE/TSET (Sound: von vorne / zurück)
 // Deck-Typ: die PC-App spielt nur eine Firmware mit demselben Typ auf
 #ifndef DECK_TYPE
 #if CONFIG_IDF_TARGET_ESP32S3
@@ -182,6 +184,7 @@ struct Tile {
   uint8_t idx;
   bool icon;
   String label;
+  bool corners = false;  // ab FW 42: Eck-Knöpfe (Bit 1 im Icon-Feld von TILE/TSET), z. B. Sound-Kachel
 };
 
 static std::vector<Tile> tiles;
@@ -236,6 +239,7 @@ static Live live[MAX_COLS * MAX_ROWS];
 static int downTile = -1;   // gerade gedrückte Kachel (für Rahmen beim Neuzeichnen)
 static int dragTarget = -1; // Verschieben (ab FW 40): Zielplatz unter dem Finger, Rahmen auch auf leerem Platz
 static bool longSent = false;     // 0,6 s erreicht: beim Loslassen LONG statt PRESS (Rahmen gelb)
+static bool tapXY = false;        // ab FW 41: PRESS mit Tipp-Ort (x %, y %) in der Kachel, von der App per TAPXY 1
 static bool deleteArmed = false;  // 1,5 s erreicht: Sicherheitsabfrage "loeschen?" (Rahmen rot)
 
 // Sicherheitsabfrage "Kachel loeschen?" – solange sie offen ist, wird nichts anderes gezeichnet
@@ -425,6 +429,37 @@ static bool fancy(LGFX_Sprite* spr) { return theme.on && hasPageBg() && spr; }
 static LGFX_Sprite frame(&tft);
 static bool haveFrame = false;
 
+// Eck-Knöpfe einer Kachel (ab FW 42, z. B. Sound): oben links grau "von vorne" (|◀), oben rechts blau
+// "zurück und wiederholen" (Kreispfeil gegen den Uhrzeigersinn mit ◀◀). Größe nach Kachelbreite.
+static void drawCorners(lgfx::LovyanGFX& g, int x, int y, int w, int h) {
+  const float d = constrain(w * 28 / 100, 18, 44);  // Durchmesser
+  const int m = max(4, w / 25), r = (int)d / 2;
+  const uint16_t white = tft.color565(255, 255, 255);
+  int cy = y + m + r;
+  // links: |◀
+  int cx = x + m + r;
+  g.fillCircle(cx, cy, r, tft.color565(96, 104, 120));
+  int hh = (int)(d * 0.22f);
+  g.fillRect(cx - (int)(d * 0.20f), cy - hh, max(2, (int)(d * 0.08f)), 2 * hh + 1, white);
+  g.fillTriangle(cx - (int)(d * 0.12f), cy, cx + (int)(d * 0.22f), cy - hh, cx + (int)(d * 0.22f), cy + hh, white);
+  // rechts: Kreispfeil mit ◀◀
+  cx = x + w - m - r;
+  g.fillCircle(cx, cy, r, tft.color565(48, 140, 255));
+  float rc = d * 0.31f, lw = max(2.0f, d * 0.085f);
+  g.fillArc(cx, cy, (int)(rc + lw / 2), (int)(rc - lw / 2), 200, 360, white);  // Bogen mit Lücke links unten
+  g.fillArc(cx, cy, (int)(rc + lw / 2), (int)(rc - lw / 2), 0, 120, white);
+  float a = 200.0f * PI / 180.0f, ex = cx + rc * cosf(a), ey = cy + rc * sinf(a);
+  float tx = sinf(a), ty = -cosf(a), nx = cosf(a), ny = sinf(a), L = d * 0.17f, B = d * 0.13f;
+  g.fillTriangle((int)(ex + tx * L), (int)(ey + ty * L), (int)(ex + nx * B), (int)(ey + ny * B),
+                 (int)(ex - nx * B), (int)(ey - ny * B), white);  // Pfeilspitze gegen den Uhrzeigersinn
+  float th = d * 0.13f, s = d * 0.11f;
+  for (float dx : {-s * 0.55f, s * 0.55f}) {
+    float px = cx + dx;
+    g.fillTriangle((int)(px - s * 0.6f), cy, (int)(px + s * 0.6f), (int)(cy - th), (int)(px + s * 0.6f),
+                   (int)(cy + th), white);
+  }
+}
+
 // Kachel i in das Ziel g zeichnen; (ox, oy) = Lage des Ziels auf dem Bildschirm.
 // spr = dasselbe Ziel als Sprite (für das Design mit Bild/Transparenz), sonst nullptr
 static void drawTileTo(lgfx::LovyanGFX& g, LGFX_Sprite* spr, int ox, int oy, int i, bool pressed, bool isLong) {
@@ -491,6 +526,7 @@ static void drawTileTo(lgfx::LovyanGFX& g, LGFX_Sprite* spr, int ox, int oy, int
       g.drawString(fitText(g, label, w - 6), x + w / 2, y + h / 2);
     }
   }
+  if (t && t->corners && !prOn) drawCorners(g, x, y, w, h);  // Eck-Knöpfe (ab FW 42)
   if (i == dragTarget) {  // Ziel beim Verschieben (ab FW 40), auch auf einem leeren Platz
     g.drawRoundRect(x, y, w, h, 10, COL_ACCENT);
     g.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 9, COL_ACCENT);
@@ -1279,7 +1315,8 @@ static void saveLayout() {
   File f = LittleFS.open("/layout.txt", "w");
   if (!f) return;
   f.printf("%d %d %d %s\n", gCols, gRows, gPages, gHash.c_str());
-  for (auto& t : tiles) f.printf("%d %d %d %s\n", t.page, t.idx, t.icon ? 1 : 0, t.label.c_str());
+  for (auto& t : tiles)
+    f.printf("%d %d %d %s\n", t.page, t.idx, (t.icon ? 1 : 0) | (t.corners ? 2 : 0), t.label.c_str());
   f.close();
 }
 
@@ -1301,7 +1338,8 @@ static void loadLayout() {
     String line = f.readStringUntil('\n');
     int tp, ti, ic, off = 0;
     if (sscanf(line.c_str(), "%d %d %d %n", &tp, &ti, &ic, &off) >= 3) {
-      Tile t{(uint8_t)tp, (uint8_t)ti, ic != 0, off > 0 ? line.substring(off) : String("")};
+      Tile t{(uint8_t)tp, (uint8_t)ti, (ic & 1) != 0, off > 0 ? line.substring(off) : String("")};
+      t.corners = (ic & 2) != 0;
       t.label.trim();
       tiles.push_back(t);
     }
@@ -1409,11 +1447,13 @@ static bool loadCalibration() {
 //   CLR <seite> <kachel>           -> Live-Kachel entfernen (ab FW 6)
 //   IMG <boot|page> <bytes>, DATA <n> + n Byte, IMGEND -> Start-/Seitenbild speichern (ab FW 8)
 //   THEME off | THEME <hash> <kachel o> <kachel u> <rand o> <rand u> <stil> <deckkraft> (ab FW 8)
+//   TAPXY <0/1>                    -> ab FW 41: PRESS mit Tipp-Ort melden (gilt bis zum nächsten HELLO)
 //   PING                           -> Lebenszeichen (ab FW 4; ab FW 9 ohne Lebenszeichen nach 5 s nur das Logo)
 //   UPD <seite> <kachel> <hatIcon> <beschriftung> [+ 8192 Byte Icon]
 //                                  -> Live-Kachel, nur RAM, nur sichtbare Seite (ab FW 2)
 // Deck -> PC:
 //   PRESS <seite> <kachel>          -> kurz angetippt (beim Loslassen)
+//   PRESS <seite> <kachel> <x> <y>  -> ab FW 41 nach TAPXY 1: dazu der Tipp-Ort in der Kachel in % (0..99)
 //   LONG <seite> <kachel>           -> 0,6-1,5 s gedrückt, beim Loslassen (statt PRESS; ab FW 3, ab FW 7 beim Loslassen)
 //   DEL <seite> <kachel>            -> Kachel nach Sicherheitsabfrage löschen (1,5 s halten; ab FW 7)
 //   MOVE <seite> <von> <nach>       -> Kachel 0,6 s gehalten und auf einen anderen Platz gezogen (ab FW 40)
@@ -1435,6 +1475,7 @@ static bool loadCalibration() {
 //                                  (ab FW 27, die letzten beiden ab FW 31; nur RAM)
 //   TIME <unix-utc> <versatz-s>    Uhrzeit für die Uhr im Ruhebild (ab FW 27)
 //   TSET <seite> <platz> <hatIcon> <beschriftung>   eine Kachel setzen; Icon vorher per ICON/ICONZ (ab FW 28)
+//                                  hatIcon (auch bei TILE): Bit 0 = Icon, Bit 1 = Eck-Knöpfe zeichnen (ab FW 42)
 //   TDEL <seite> <platz>           eine Kachel samt Icon löschen (ab FW 28)
 //   LHASH <hash>                   Prüfsumme des Layouts nach TSET/TDEL speichern (ab FW 28)
 // WLAN (ab FW 12; Texte als Hex, weil Namen/Passwörter Leerzeichen enthalten können):
@@ -1760,6 +1801,7 @@ static void handleLine(char* line) {
   }
 
   if (strncmp(line, "HELLO", 5) == 0) {
+    tapXY = false;  // neue App: erst nach TAPXY 1 den Tipp-Ort mitschicken
     // 7. Feld (ab FW 5): 1 = Seite wird im PSRAM gezeichnet (flimmerfrei), 0 = Kachel für Kachel
     // 8. Feld (ab FW 8): Prüfsumme des gespeicherten Designs ("none" = keins)
     // 9. Feld (ab FW 12): IP im WLAN oder "-"
@@ -1788,7 +1830,8 @@ static void handleLine(char* line) {
       io->println("ERR tile");
       return;
     }
-    Tile t{(uint8_t)p, (uint8_t)i, ic != 0, off > 0 ? String(line + 5 + off) : String("")};
+    Tile t{(uint8_t)p, (uint8_t)i, (ic & 1) != 0, off > 0 ? String(line + 5 + off) : String("")};
+    t.corners = (ic & 2) != 0;
     t.label.trim();
     pending.push_back(t);
     io->println("ACK");
@@ -1860,9 +1903,10 @@ static void handleLine(char* line) {
         break;
       }
     }
-    if (del || !ic) LittleFS.remove(iconPath(p, i));
+    if (del || !(ic & 1)) LittleFS.remove(iconPath(p, i));
     if (!del) {
-      Tile t{(uint8_t)p, (uint8_t)i, ic != 0, off > 0 ? String(line + 5 + off) : String("")};
+      Tile t{(uint8_t)p, (uint8_t)i, (ic & 1) != 0, off > 0 ? String(line + 5 + off) : String("")};
+      t.corners = (ic & 2) != 0;
       t.label.trim();
       tiles.push_back(t);
     }
@@ -2187,6 +2231,9 @@ static void handleLine(char* line) {
     io->println("ACK");
   } else if (strcmp(line, "PING") == 0) {
     io->println("ACK");  // Lebenszeichen der PC-App (ab FW 4)
+  } else if (strncmp(line, "TAPXY", 5) == 0) {
+    tapXY = atoi(line + 5) != 0;  // ab FW 41: PRESS mit Tipp-Ort in der Kachel (nur wenn die App es kann)
+    io->println("ACK");
   } else if (strcmp(line, "WSTAT") == 0) {
     // WLAN-Diagnose (ab FW 37): Signal, letzter Trenngrund, Anzahl Verluste, Signal davor, Laufzeit, Startgrund
     io->printf("WSTAT %d %d %d %d %lu %d\n", WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0, wifiLostReason,
@@ -2735,7 +2782,15 @@ static void pollTouch() {
       tft.startWrite();
       drawTile(downTile, false);
       tft.endWrite();
-      io->printf(longSent ? "LONG %d %d\n" : "PRESS %d %d\n", curPage, downTile);
+      if (!longSent && tapXY) {  // wo in der Kachel aufgesetzt wurde, 0..99 % (z. B. Ecken der Sound-Kachel)
+        int x, y, w, h;
+        tileRect(downTile, x, y, w, h);
+        int px = constrain((int)((downX - x) * 100 / max(1, w)), 0, 99);
+        int py = constrain((int)((downY - y) * 100 / max(1, h)), 0, 99);
+        io->printf("PRESS %d %d %d %d\n", curPage, downTile, px, py);
+      } else {
+        io->printf(longSent ? "LONG %d %d\n" : "PRESS %d %d\n", curPage, downTile);
+      }
     } else if (downNav != 0 && gPages > 1) {
       curPage = (curPage + downNav + gPages) % gPages;
       clearLive();

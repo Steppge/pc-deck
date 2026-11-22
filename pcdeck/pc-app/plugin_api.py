@@ -150,6 +150,7 @@ class PressContext:
         self.page = page
         self.idx = idx
         self.link = link  # deck.DeckLink oder None
+        self.pos = None   # Tipp-Ort in der Kachel (x %, y %) oder None (ältere Firmware, Drehknopf, langer Tipper)
 
     @property
     def key(self):

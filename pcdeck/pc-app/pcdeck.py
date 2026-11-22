@@ -24,6 +24,7 @@ import fwfile
 from deck import APP_DIR, Config, DeckManager
 from version import VERSION
 from config_gui import ConfigWindow
+from paths import POWERSHELL
 
 try:
     from tkinterdnd2 import TkinterDnD
@@ -121,7 +122,7 @@ def set_autostart(enable):
         "$s.TargetPath=$env:TGT;$s.Arguments=$env:ARGS;$s.WorkingDirectory=$env:WD;$s.Save()"
     )
     env = dict(os.environ, LNK=STARTUP_LNK, TGT=target, ARGS=args, WD=workdir)
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, check=True,
+    subprocess.run([POWERSHELL, "-NoProfile", "-Command", ps], env=env, check=True,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 

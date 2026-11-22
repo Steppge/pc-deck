@@ -1,4 +1,5 @@
-"""Kachel-Typen "sound" (Soundboard) und "sound_stop_all".
+"""Kachel-Typen "sound" (Soundboard, ab 1.062 mit Ecken: oben links von vorne, oben rechts 0,7 s zurück)
+und "sound_stop_all".
 
 sound: spielt eine Audiodatei (MP3/WAV/OGG/FLAC) auf dem PC ab – Lautstärke, Ausgabegerät
 ("Standardgerät" folgt der Audio-Umschaltung), optional ein zweites Gerät (virtuelles Kabel für
@@ -148,8 +149,9 @@ def _note(d, color):
 class Sound(LiveTileType):
     id = "sound"
     name = "Sound abspielen (Soundboard)"
-    fields = [Field("use_hint", "Am Deck: tippen = abspielen (läuft er schon: wieder von vorne), "
-                                "lang tippen = stoppen.", kind="info", default=""),
+    fields = [Field("use_hint", "Am Deck: tippen = abspielen bzw. stoppen; Ecke oben links = von vorne; Ecke oben "
+                                "rechts = 0,7 s zurück (innerhalb 1 s nochmal = wieder dorthin); lang tippen = "
+                                "stoppen. Die Ecken brauchen Deck-Firmware 1.041.", kind="info", default=""),
               Field("file", "Audiodatei (MP3, WAV, OGG, FLAC):", kind="file"),
               Field("search", "Sounds suchen und herunterladen ...", kind="tool", default=_open_search),
               Field("sources", "Freie Sounds finden ...", kind="links", default=SOUND_SOURCES),
@@ -162,6 +164,7 @@ class Sound(LiveTileType):
                     width=40),
               Field("color", "Farbe des Knopfs:", kind="choice", default="", choices=COLOR_CHOICES, width=40)]
     idle_state = None  # spielt nicht = sieht aus wie im Flash
+    corners = True     # Deck zeichnet Eck-Knöpfe: oben links von vorne, oben rechts 0,7 s zurück (ab FW 42)
 
     def is_valid(self, tile):
         return bool(tile.get("file"))
@@ -189,15 +192,32 @@ class Sound(LiveTileType):
             d.rounded_rectangle((1, 1, 62, 62), 9, outline=GREEN, width=3)
             d.rectangle((8, 55, 56, 58), fill=TRACK)
             d.rectangle((8, 55, 8 + round(48 * state / 20), 58), fill=GREEN)
-        return img, self.label(tile)
+        return img, self.label(tile)  # die Eck-Knöpfe zeichnet das Deck selbst in die Kachel-Ecken (ab FW 42)
 
     def icon(self, tile, label):
         return self.render(tile, None, None)[0]
 
     def on_press(self, tile, ctx):
+        """Ab App 1.062 je nach Tipp-Ort: Ecke oben links = von vorne, Ecke oben rechts = 0,7 s zurück,
+        sonst starten bzw. stoppen. Ohne Tipp-Ort (ältere Firmware) gilt der Rest der Kachel."""
         sp = _sp()
         key = ctx.key if ctx else tile.get("file", "")
-        sp.stop(key)  # läuft er schon: von vorne (mehrmals tippen = immer wieder neu)
+        pos = getattr(ctx, "pos", None)
+        zone = None
+        if pos and pos[1] < ZONE_Y:
+            zone = "restart" if pos[0] < ZONE else "repeat" if pos[0] >= 100 - ZONE else None
+        playing = sp.progress(key) is not None
+        if zone == "repeat" and playing:
+            _repeat(sp, key, ctx)
+            return
+        if zone is None and playing:  # Rest der Kachel: läuft er, stoppen
+            sp.stop(key)
+            _marks.pop(key, None)
+            if ctx and ctx.link:
+                ctx.link.request_live_update(0.1)
+            return
+        sp.stop(key)  # von vorne (Ecke oben links, oder er lief nicht)
+        _marks.pop(key, None)
         devices = [tile.get("device", "")] + ([tile["device2"]] if tile.get("device2") else [])
         try:
             missing = sp.play(key, tile.get("file", ""), int(tile.get("volume", "50")) / 100, devices,
@@ -218,7 +238,9 @@ class Sound(LiveTileType):
 
     def on_long_press(self, tile, ctx):
         """Lang tippen: diesen Sound stoppen."""
-        _sp().stop(ctx.key if ctx else tile.get("file", ""))
+        key = ctx.key if ctx else tile.get("file", "")
+        _sp().stop(key)
+        _marks.pop(key, None)
         if ctx and ctx.link:
             ctx.link.request_live_update(0.1)
 
@@ -244,6 +266,80 @@ class SoundStopAll(TileType):
         _sp().stop_all()
         if ctx and ctx.link:
             ctx.link.request_live_update(0.1)
+
+
+def _rewind_loop_badge(color, size=30):
+    """Rundes Abzeichen mit Rewind-Schleife: Kreispfeil gegen den Uhrzeigersinn, innen ◀◀ (4-fach gezeichnet)."""
+    S = 4
+    W = size * S
+    badge = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    d = ImageDraw.Draw(badge)
+    d.ellipse((0, 0, W - 1, W - 1), fill=color)
+    c, r, w = W / 2, W * 0.31, int(W * 0.085)
+    d.arc((c - r, c - r, c + r, c + r), 200, 520 - 40, fill=WHITE, width=w)  # Kreis mit Lücke links unten
+    # Pfeilspitze am Ende des Bogens (bei 200°), zeigt gegen den Uhrzeigersinn
+    import math
+    a = math.radians(200)
+    ex, ey = c + r * math.cos(a), c + r * math.sin(a)
+    t = (math.sin(a), -math.cos(a))  # Richtung gegen den Uhrzeigersinn (Bildschirm: y nach unten)
+    n = (math.cos(a), math.sin(a))
+    L, B = W * 0.17, W * 0.13
+    tip = (ex + t[0] * L, ey + t[1] * L)
+    d.polygon([tip, (ex + n[0] * B, ey + n[1] * B), (ex - n[0] * B, ey - n[1] * B)], fill=WHITE)
+    # ◀◀ in der Mitte
+    h, s = W * 0.13, W * 0.11
+    for dx in (-s * 0.55, s * 0.55):
+        x = c + dx
+        d.polygon([(x - s * 0.6, c), (x + s * 0.6, c - h), (x + s * 0.6, c + h)], fill=WHITE)
+    return badge.resize((size, size), Image.LANCZOS)
+
+
+def _restart_badge(color, size=30):
+    """Rundes Abzeichen "von vorne": senkrechter Strich und Dreieck nach links (|◀), 4-fach gezeichnet."""
+    S = 4
+    W = size * S
+    badge = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    d = ImageDraw.Draw(badge)
+    d.ellipse((0, 0, W - 1, W - 1), fill=color)
+    c, h = W / 2, W * 0.22
+    d.rectangle((c - W * 0.2, c - h, c - W * 0.12, c + h), fill=WHITE)
+    d.polygon([(c - W * 0.12, c), (c + W * 0.22, c - h), (c + W * 0.22, c + h)], fill=WHITE)
+    return badge.resize((size, size), Image.LANCZOS)
+
+
+ZONE = 34                    # Ecke = linke bzw. rechte 34 % der Kachel ...
+ZONE_Y = 45                  # ... in den oberen 45 % (die runden Eck-Knöpfe des Decks reichen so weit)
+BADGE_GREY = (96, 104, 120)  # "von vorne"
+BADGE_BLUE = (48, 140, 255)  # "0,7 s zurück"
+PREROLL = 0.7   # Stelle so weit vor dem Tipper – man hört erst und tippt dann
+WINDOW = 1.0    # so lange nach dem letzten Tipper springt der nächste wieder auf dieselbe Stelle
+_marks = {}     # Sound-Schlüssel -> {"mark": Sekunden, "last": Zeit des letzten Tippers}
+
+
+def _mmss(sec):
+    sec = int(sec)
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _repeat(sp, key, ctx):
+    """Ecke oben rechts: 0,7 s vor dem Tipper eine Stelle setzen und sofort dorthin springen; innerhalb 1 s nach
+    dem letzten Tipper wieder auf dieselbe Stelle, danach setzt der nächste Tipper eine neue."""
+    import time
+    now = time.monotonic()
+    st = _marks.get(key)
+    if st and now - st["last"] <= WINDOW:
+        sp.seek(key, st["mark"])
+    else:
+        pos = sp.position(key)
+        if pos is None:
+            return
+        st = _marks[key] = {"mark": max(0.0, pos - PREROLL)}
+        sp.seek(key, st["mark"])
+        if ctx and ctx.link:
+            ctx.link.request_osd(None, "Stelle " + _mmss(st["mark"]))
+    st["last"] = now
+    if ctx and ctx.link:
+        ctx.link.request_live_update(0.1)
 
 
 for _t in (Sound(), SoundStopAll()):

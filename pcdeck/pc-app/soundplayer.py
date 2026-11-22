@@ -112,8 +112,10 @@ def preload(path):
 
 # ----------------------------------------------------------------- Wiedergabe
 class _Play:
-    def __init__(self, key, data, rate, volume, device):
+    def __init__(self, key, data, rate, volume, device, path=""):
         self.key = key
+        self.path = path
+        self.rate = rate
         self.data = data
         self.pos = 0
         self.volume = volume
@@ -162,7 +164,7 @@ def play(key, path, volume=1.0, devices=("",), stop_others=False):
             missing.append(name or "Standardgerät")
         else:
             found.append(idx)
-    plays = [_Play(key, data, rate, max(0.0, min(1.0, volume)), idx) for idx in found]
+    plays = [_Play(key, data, rate, max(0.0, min(1.0, volume)), idx, path) for idx in found]
     with _lock:
         _playing.setdefault(key, []).extend(plays)
     for p in plays:
@@ -204,6 +206,25 @@ def stop_all():
         keys = list(_playing)
     for k in keys:
         stop(k)
+
+
+def _active(key):
+    with _lock:
+        return [p for p in _playing.get(key, []) if p.stream.active]
+
+
+def position(key):
+    """Aktuelle Stelle des Sounds in Sekunden oder None (spielt nicht)."""
+    plays = _active(key)
+    return max(p.pos / p.rate for p in plays) if plays else None
+
+
+def seek(key, seconds):
+    """Sound an diese Stelle springen lassen (alle Ausgabegeräte gemeinsam). False = spielt nicht."""
+    plays = _active(key)
+    for p in plays:
+        p.pos = max(0, min(len(p.data), int(seconds * p.rate)))
+    return bool(plays)
 
 
 def progress(key):

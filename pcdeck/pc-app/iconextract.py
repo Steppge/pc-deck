@@ -11,6 +11,7 @@ import os
 import threading
 
 from PIL import Image, ImageChops
+from paths import POWERSHELL
 
 ICON_SZ = 64
 TILE_BG = (44, 48, 58)  # muss zur Kachelfarbe in der Firmware passen
@@ -169,7 +170,7 @@ def _norm(p):
 
 def _scan(script, env=None):
     import subprocess
-    out = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, timeout=30,
+    out = subprocess.run([POWERSHELL, "-NoProfile", "-Command", script], capture_output=True, timeout=30,
                          env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     for line in out.decode("utf-8", "replace").splitlines():
         target, _, lnk = line.strip().partition("|")

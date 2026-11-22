@@ -30,7 +30,7 @@ import time
 import urllib.parse
 
 import winsecret
-from paths import APP_DIR
+from paths import APP_DIR, POWERSHELL
 
 log = logging.getLogger("pcdeck")
 
@@ -202,7 +202,7 @@ def _pem(kind, b64):
 
 
 def _make_cert(name):
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_CERT % name],
+    r = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", _PS_CERT % name],
                        capture_output=True, text=True, timeout=60, creationflags=CREATE_NO_WINDOW)
     parts = r.stdout.strip().split("|")
     if r.returncode != 0 or len(parts) != 2:
