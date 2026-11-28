@@ -1,0 +1,14 @@
+{
+    "name": "p4board",
+    "version": "1.0.0",
+    "description": "Board code of the CrowPanel 9\" ESP32-P4, built read-only from the display project grblHAL-Plugin-Display/esp32p4/src: display, touch, beep, battery, ESP32-C6 reset, clock font. Nothing is copied.",
+    "build": {
+        "srcDir": "../../../../grblHAL-Plugin-Display/esp32p4/src",
+        "includeDir": "../../../../grblHAL-Plugin-Display/esp32p4/src",
+        "srcFilter": ["-<*>", "+<display.cpp>", "+<touch.cpp>", "+<beep.cpp>", "+<battery.cpp>", "+<wifi_c6.cpp>", "+<font_clock_120.c>"],
+        "libLDFMode": "deep+"
+    },
+    "dependencies": [
+        { "name": "lvgl" }
+    ]
+}
