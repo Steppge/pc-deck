@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
 
 import boschshc
+import shelly
 import deckview
 import fwfile
 import iconextract
@@ -2074,7 +2075,7 @@ class BoschDialog(_Pane):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.title("Bosch Smart Home")
+        self.title("Smart Home")
         self.transient(parent)
         self.resizable(False, False)
         self.results = queue.Queue()
@@ -2135,8 +2136,9 @@ class BoschDialog(_Pane):
                               "Kopplung in PC-Deck vergessen. Den Eintrag „OSS PC-Deck“ im Controller "
                               "kannst du in der Bosch-App löschen.")
         self.unpair_btn.pack(side="left", padx=4)
+        self._build_shelly(f, row=6)
         b2 = ttk.Frame(f)
-        b2.grid(row=6, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        b2.grid(row=7, column=0, columnspan=3, sticky="e", pady=(10, 0))
         ttk.Button(b2, text="Abbrechen", command=self.cancel).pack(side="left", padx=4)
         tip(ttk.Button(b2, text="OK", style="Accent.TButton", command=self.close),
             "Angehakte Geräte übernehmen und sofort ans Deck senden.").pack(side="left")
@@ -2158,7 +2160,7 @@ class BoschDialog(_Pane):
                               else "Nicht gekoppelt.")
         for w in (self.list_btn, self.unpair_btn):
             w.configure(state="normal" if boschshc.paired() and not self.busy else "disabled")
-        for w in (self.pair_btn, self.search_btn):
+        for w in (self.pair_btn, self.search_btn, self.sh_btn):
             w.configure(state="disabled" if self.busy else "normal")
 
     def _work(self, fn, done):
@@ -2246,14 +2248,8 @@ class BoschDialog(_Pane):
         ids = [i for i in self.order if i in on] + [i for i in on if i not in self.order]
         devs = [{"id": i, "kind": self.checks[i][1]["kind"], "name": self.checks[i][1]["name"],
                  "room": self.checks[i][1]["room"]} for i in ids]
-        old = (self.win.cfg.get("smarthome") or {}).get("devices") or []
-        if devs == old:
+        if not self._store_smarthome("devices", devs):
             return
-        self.win.cfg["smarthome"] = {"devices": devs}
-        stored = self.win.config_store.deck_copy(self.win.deck_id)
-        if stored is not None:
-            stored["smarthome"] = {"devices": devs}
-            self.win.config_store.set_deck(self.win.deck_id, stored)
         link = self.win.manager.link(self.win.deck_id)
         if link:
             link.request_sync()
@@ -2270,9 +2266,101 @@ class BoschDialog(_Pane):
             if link:
                 link.request_sync()  # SmartHome-Seite verschwindet
 
+    # -- Shelly (Steckdosen, Energiemesser) – ohne Kopplung, ohne Passwort
+    def _build_shelly(self, f, row):
+        box = ttk.LabelFrame(f, text="Shelly (Steckdosen, Energiemesser)", padding=8)
+        box.grid(row=row, column=0, columnspan=3, sticky="we", pady=(14, 0))
+        top = ttk.Frame(box)
+        top.pack(fill="x")
+        self.sh_btn = tip(ttk.Button(top, text="Shelly suchen", command=self.shelly_search),
+                          "Sucht Shelly-Geräte im eigenen Netz (dauert ein paar Sekunden).")
+        self.sh_btn.pack(side="left")
+        self.sh_status = ttk.Label(top, text="", foreground=DIM)
+        self.sh_status.pack(side="left", padx=(8, 0))
+        ttk.Label(box, foreground=DIM, justify="left", wraplength=360,
+                  text="Angehakte Shellys erscheinen auf der Seite „SmartHome“. Steckdose: tippen = an/aus, "
+                       "„Test“ schaltet sie hier einmal um. Energiemesser: zeigt die Leistung.").pack(
+            anchor="w", pady=(6, 0))
+        self.sh_list = ttk.Frame(box)
+        self.sh_list.pack(fill="x", pady=(6, 0))
+        self.sh_rows = {}  # mac/id -> (BooleanVar, StringVar Name, Gerät)
+        for d in (self.win.cfg.get("smarthome") or {}).get("shelly") or []:
+            self._shelly_row(d, True)
+
+    def _shelly_row(self, d, checked):
+        key = d.get("mac") or d.get("id") or d.get("host")
+        if key in self.sh_rows:  # schon angehakt: nur die (evtl. neue) Adresse übernehmen
+            self.sh_rows[key][2].update({k: v for k, v in d.items() if k in ("host", "gen", "kind", "model") and v})
+            return
+        n = len(self.sh_rows)
+        kinds = {"switch": "Steckdose", "em": "Energiemesser"}
+        v, name = tk.BooleanVar(value=checked), tk.StringVar(value=d.get("name") or d.get("model") or "Shelly")
+        auth = d.get("auth")
+        cb = ttk.Checkbutton(self.sh_list, variable=v,
+                             text=f"{kinds.get(d.get('kind'), 'Gerät')} {d.get('host', '')}"
+                                  + (" (Passwort – geht nicht)" if auth else ""))
+        cb.grid(row=n, column=0, sticky="w")
+        if auth:
+            cb.state(["disabled"])
+            v.set(False)
+        tip(ttk.Entry(self.sh_list, textvariable=name, width=18), "Name auf der Kachel.").grid(
+            row=n, column=1, sticky="w", padx=(8, 0))
+        if d.get("kind") == "switch" and not auth:
+            tip(ttk.Button(self.sh_list, text="Test", width=6, command=lambda: self._shelly_test(key)),
+                "Schaltet die Steckdose einmal um – so siehst du, welche es ist.").grid(row=n, column=2, padx=(6, 0))
+        self.sh_rows[key] = (v, name, dict(d))
+
+    def shelly_search(self):
+        self.sh_status.configure(text="Suche ...")
+        self._work(shelly.discover, self._on_shelly_search)
+
+    def _on_shelly_search(self, ok, found):
+        if not ok:
+            self.sh_status.configure(text=f"Suche: {found}")
+            return
+        for d in sorted(found, key=lambda x: tuple(int(p) for p in x["host"].split("."))):
+            self._shelly_row(d, False)
+        self.sh_status.configure(text=f"{len(found)} gefunden." if found else "Keine Shellys gefunden.")
+
+    def _shelly_test(self, key):
+        d = self.sh_rows[key][2]
+
+        def done(ok, val):
+            if not ok:
+                self.sh_status.configure(text=f"Test: {val}")
+            else:
+                self.sh_status.configure(text=f"{d['host']}: " + ("umgeschaltet" if val is None else
+                                                                  ("an" if val else "aus")))
+        self._work(lambda: shelly.toggle(d["host"], int(d.get("gen") or 2)), done)
+
+    def _selected_shelly(self):
+        return [{"host": d["host"], "gen": int(d.get("gen") or 2), "kind": d.get("kind") or "switch",
+                 "model": d.get("model", ""), "mac": d.get("mac", ""), "id": d.get("id", ""),
+                 "name": name.get().strip() or d.get("model") or "Shelly"}
+                for v, name, d in self.sh_rows.values() if v.get()]
+
+    def _store_smarthome(self, key, value):
+        """cfg["smarthome"][key] setzen (der Rest bleibt) und speichern. True = geändert."""
+        sh = dict(self.win.cfg.get("smarthome") or {})
+        if (sh.get(key) or []) == value:
+            return False
+        sh[key] = value
+        self.win.cfg["smarthome"] = sh
+        stored = self.win.config_store.deck_copy(self.win.deck_id)
+        if stored is not None:
+            st = dict(stored.get("smarthome") or {})
+            st[key] = value
+            stored["smarthome"] = st
+            self.win.config_store.set_deck(self.win.deck_id, stored)
+        return True
+
     def close(self):
         self.v_pw.set("")
         self._save_selection()
+        if self._store_smarthome("shelly", self._selected_shelly()):
+            link = self.win.manager.link(self.win.deck_id)
+            if link:
+                link.request_sync()
         self.destroy()
 
     def cancel(self):
@@ -2758,7 +2846,7 @@ class ConfigWindow(tk.Toplevel):
         self._nav(nav, "♫   Soundboard", self.edit_soundboard,
                   "Sounds anhaken: daraus entsteht die Seite „Soundboard“ am Ende des Decks.", "sound")
         self._nav(nav, "⌂   SmartHome", self.edit_smarthome,
-                  "Bosch Smart Home Controller koppeln: Kacheln für Rollladen und Licht.", "home")
+                  "Bosch Smart Home (Rollladen, Licht) und Shelly (Steckdosen, Energiemesser): Seite „SmartHome“.", "home")
         self._nav(nav, "▤   Drucker", self.edit_printer,
                   "Klipper-3D-Drucker (Moonraker): Seite „Drucker“ mit Bett-Temperatur, Homing, Z-Versatz, "
                   "Z-Tilt, Geschwindigkeit und Retract.", "printer")
@@ -2948,7 +3036,8 @@ class ConfigWindow(tk.Toplevel):
                     if p == self.page and i < len(tiles) and tiles[i] and plugin_api.get(tiles[i]).live}
         title = (view.get("page_titles") or {}).get(self.page)
         self._base = deckview.render(view, self.page, live=live, title=title, selected=self.selected,
-                                     accent=C["accent_rgb"], volume=getattr(link, "vol_sent", None))
+                                     accent=C["accent_rgb"], volume=getattr(link, "vol_sent", None),
+                                     muted=bool(getattr(link, "mute_sent", False)))
         self._show_image()
         self.page_label.configure(text=f"Seite {self.page + 1} / {len(view['pages'])}")
         n = len(auto_apps(self.cfg)[self.page]) if self._own() else 0
@@ -2968,7 +3057,7 @@ class ConfigWindow(tk.Toplevel):
         if not self.winfo_exists():
             return
         link = self.manager.link(self.deck_id)
-        ver = (getattr(link, "live_version", 0), link.visible_page, link.vol_sent) if link else None
+        ver = (getattr(link, "live_version", 0), link.visible_page, link.vol_sent, link.mute_sent) if link else None
         if ver != getattr(self, "_live_ver", None):
             self._live_ver = ver
             if link and link.visible_page == self.page:

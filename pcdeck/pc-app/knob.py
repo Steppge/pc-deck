@@ -38,6 +38,10 @@ PRESS_ACTIONS = [("mute", "Ton stumm / an"), ("mic_mute", "Mikrofon stumm / an")
 DOUBLE_S = 0.4      # zweiter Druck innerhalb dieser Zeit = Doppeldruck
 SHUTDOWN_S = 10     # Countdown vor dem Herunterfahren bzw. Energie sparen
 LINK_ACTIONS = {"pages", "page1", "tile"}  # führt der DeckLink aus
+# Countdown-Arten: (Wort im Countdown, Name für "... abgebrochen") und shutdown.exe-Argumente
+COUNTDOWN = {"shutdown": ("Aus", "Herunterfahren"), "off": ("Aus", "Herunterfahren"),
+             "restart": ("Neustart", "Neustart"), "sleep": ("Standby", "Energie sparen")}
+SHUTDOWN_ARGS = {"shutdown": ["/s", "/t", "0"], "off": ["/s", "/f", "/t", "0"], "restart": ["/r", "/f", "/t", "0"]}
 
 DEFAULT_PRESET = {"rot": "volume", "rotp": "output", "press": "mute", "long": "shutdown", "double": "sleep",
                   "step": 2, "app": "", "devices": [], "devices_names": {},
@@ -128,15 +132,21 @@ class Worker:
             return False
         cd[0].set()
         self._shutdown = None
-        self.osd(None, "Herunterfahren abgebrochen" if cd[1] == "shutdown" else "Energie sparen abgebrochen")
-        log.info("Drehknopf: %s abgebrochen", cd[1])
+        self.osd(None, COUNTDOWN[cd[1]][1] + " abgebrochen")
+        log.info("Countdown %s abgebrochen", cd[1])
         return True
 
+    def start_countdown(self, kind):
+        """Big-Deck-Tasten (SYS): "sleep", "restart" oder "off" (erzwungen, ohne Speichern)."""
+        if self._shutdown is None:
+            self._start_countdown(kind)
+
     def _start_countdown(self, kind):
-        """kind "shutdown" (PC aus) oder "sleep" (Standby) nach SHUTDOWN_S Sekunden."""
+        """kind "shutdown" (PC aus), "off" (aus ohne Speichern), "restart" (erzwungen) oder "sleep" (Standby)
+        nach SHUTDOWN_S Sekunden."""
         ev = threading.Event()
         self._shutdown = (ev, kind)
-        word = "Aus" if kind == "shutdown" else "Standby"
+        word = COUNTDOWN[kind][0]
 
         def run():
             for left in range(SHUTDOWN_S, 0, -1):
@@ -146,9 +156,9 @@ class Worker:
             if not self._shutdown or self._shutdown[0] is not ev:
                 return
             self._shutdown = None
-            if kind == "shutdown":
-                log.info("Drehknopf: PC wird heruntergefahren")
-                subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=0x08000000)  # CREATE_NO_WINDOW
+            if kind in SHUTDOWN_ARGS:
+                log.info("PC: %s", COUNTDOWN[kind][1])
+                subprocess.Popen(["shutdown"] + SHUTDOWN_ARGS[kind], creationflags=0x08000000)  # CREATE_NO_WINDOW
             else:
                 log.info("Drehknopf: Energie sparen")
                 self.osd(None, "Energie sparen")

@@ -4,7 +4,7 @@ Maße und Regeln wie in firmware/src/main.cpp (tileRect, drawTileTo, fillGlassTo
 
 import os
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 import theme
 from deck import ascii_label, is_big, tile_icon, tile_label
@@ -14,9 +14,9 @@ KEY = (44, 48, 58)
 COL_BG, COL_TILE, COL_TEXT, COL_DIM = (18, 18, 22), (44, 48, 58), (235, 235, 240), (130, 135, 150)
 
 # Big-Deck (Firmware deck.cpp im grblHAL-Display): Kachelbereich unter der Statusleiste (60 px), rechts die
-# Lautstärke-Leiste; Abstände GAP, Navigationsleiste NAV_H, Icons 1x/1,5x/2x wie place_tiles()
-BIG_W, BIG_H, BIG_NAV_H, BIG_GAP, BIG_VOL_W, BIG_LABEL_H = 1024, 540, 56, 10, 84, 30
-BIG_GRID_W = BIG_W - BIG_VOL_W
+# Leiste mit PC-Tasten und Lautstärke-Quadrat; Abstände GAP, Navigationsleiste NAV_H, Icons 1x/1,5x/2x wie place_tiles()
+BIG_W, BIG_H, BIG_NAV_H, BIG_GAP, BIG_SIDE_W, BIG_LABEL_H = 1024, 540, 56, 10, 84, 30
+BIG_GRID_W = BIG_W - BIG_SIDE_W
 COL_ACCENT = (80, 150, 255)
 
 _fonts = {}
@@ -145,8 +145,8 @@ def _fit(d, text, max_w, fnt=None):
     return text + ".."
 
 
-def _render_big(cfg, page, live, title, selected, accent, volume):
-    """Big-Deck: Seite wie deck.cpp (draw_tile, place_tiles, draw_nav, Lautstärke-Leiste) – noch ohne Designs."""
+def _render_big(cfg, page, live, title, selected, accent, volume, muted):
+    """Big-Deck: Seite wie deck.cpp (draw_tile, place_tiles, draw_nav, PC-Tasten, Lautstärke-Quadrat)."""
     t = theme.settings(cfg)
     res = theme.build(t, big=True) if t else None
     out = Image.new("RGB", (BIG_W, BIG_H), COL_BG)
@@ -208,70 +208,38 @@ def _render_big(cfg, page, live, title, selected, accent, volume):
         d.text((BIG_GRID_W - BIG_GAP - 80, y0 + BIG_NAV_H // 2), ">", font=font(24), fill=COL_TEXT, anchor="mm")
         nav = ascii_label(title) if title else f"{page + 1} / {pages}"
         d.text((BIG_GRID_W // 2, y0 + BIG_NAV_H // 2), nav, font=font(22), fill=COL_TEXT, anchor="mm")
-    # Lautstärke-Leiste wie deck.cpp (Big-Deck FW 38): Mischpult-Fader – Schlitz 8x420 (y 60..480) mit Skala,
-    # leuchtender Pegel, silberne Sattel-Kappe 46x64; Lautsprecher oben, Wert unten
-    cx = BIG_GRID_W + BIG_VOL_W // 2
-    d.polygon([(cx - 9, 12), (cx - 4, 12), (cx + 2, 6), (cx + 2, 24), (cx - 4, 18), (cx - 9, 18)], fill=COL_DIM)
-    sy, sh = 60, 420
-    for n in range(11):  # Skala
-        y = sy + n * 42
-        ln, col = (12, (0x7A, 0x7F, 0x8C)) if n in (0, 5, 10) else (7, (0x4A, 0x4E, 0x58))
-        d.rectangle((cx - 10 - ln, y - 1, cx - 11, y), fill=col)
-        d.rectangle((cx + 10, y - 1, cx + 9 + ln, y), fill=col)
-    d.rounded_rectangle((cx - 4, sy, cx + 3, sy + sh - 1), 4, fill=(0x07, 0x08, 0x0B), outline=(0x3A, 0x3E, 0x48))
-    v = 50 if volume is None else max(0, min(100, int(volume)))
-    ky = sy + sh - sh * v // 100
-    glow = Image.new("L", (BIG_VOL_W, BIG_H))
-    ImageDraw.Draw(glow).rounded_rectangle((BIG_VOL_W // 2 - 4, ky, BIG_VOL_W // 2 + 3, sy + sh - 1), 4, fill=160)
-    glow = glow.filter(ImageFilter.GaussianBlur(6))
-    out.paste(Image.new("RGB", glow.size, COL_ACCENT), (BIG_GRID_W, 0), glow)
-    d.rounded_rectangle((cx - 4, ky, cx + 3, sy + sh - 1), 4, fill=COL_ACCENT)
-    CW, CH, E = 46, 64, 18  # Kappe Breite, Höhe, erhöhte Enden
-    kx0, ky0 = cx - CW // 2, ky - CH // 2
-    sh_m = Image.new("L", (BIG_VOL_W, BIG_H))
-    ImageDraw.Draw(sh_m).rounded_rectangle((kx0 - BIG_GRID_W, ky0 + 4, kx0 - BIG_GRID_W + CW - 1, ky0 + CH + 3), 6,
-                                           fill=180)
-    sh_m = sh_m.filter(ImageFilter.GaussianBlur(7))
-    out.paste(Image.new("RGB", sh_m.size, (0, 0, 0)), (BIG_GRID_W, 0), sh_m)
-    # Kappe in Sattelform (wie deck.cpp): erhöhte Enden mit Riffeln, Mulde dazwischen, weiße Mittellinie
-    cap = Image.new("RGB", (CW, CH))
-    cp = ImageDraw.Draw(cap)
-
-    def vgrad(y0, y1, c0, c1, x0=0, x1=CW - 1):
-        for r in range(y0, y1 + 1):
-            cp.line((x0, r, x1, r), fill=_mix(c0, c1, (r - y0) / max(1, y1 - y0)))
-
-    def blend_line(y, x0, x1, col, a):
-        for xx in range(x0, x1 + 1):
-            cap.putpixel((xx, y), _mix(cap.getpixel((xx, y)), col, a / 255))
-
-    cy = CH // 2
-    vgrad(0, CH - 1, (0xD9, 0xDC, 0xE3), (0x7C, 0x81, 0x8C))
-    vgrad(1 + E, cy - 1, (0x80, 0x84, 0x8E), (0xC6, 0xC9, 0xD0), 1, CW - 2)  # Mulde
-    vgrad(cy, CH - 2 - E, (0xC6, 0xC9, 0xD0), (0x80, 0x84, 0x8E), 1, CW - 2)
-    for y0, c0, c1 in ((1, (0xE6, 0xE8, 0xED), (0xA9, 0xAD, 0xB6)),
-                       (CH - 1 - E, (0xA9, 0xAD, 0xB6), (0xE6, 0xE8, 0xED))):  # erhöhte Enden
-        end_img = Image.new("RGB", (CW - 2, E))
-        ed = ImageDraw.Draw(end_img)
-        for r in range(E):
-            ed.line((0, r, CW - 3, r), fill=_mix(c0, c1, r / (E - 1)))
-        em = Image.new("L", (CW - 2, E))
-        ImageDraw.Draw(em).rounded_rectangle((0, 0, CW - 3, E - 1), 5, fill=255)
-        cap.paste(end_img, (1, y0), em)
-    for y in (4, 8, 12, CH - 1 - 5, CH - 1 - 9, CH - 1 - 13):  # Riffel
-        cp.line((4, y, CW - 5, y), fill=(0x3A, 0x3D, 0x46))
-        blend_line(y + 1, 4, CW - 5, (255, 255, 255), 110)
-    blend_line(1, 6, CW - 7, (255, 255, 255), 120)  # Glanz oben
-    blend_line(cy - 2, 1, CW - 2, (0x3A, 0x3D, 0x46), 160)  # Mittellinie
-    cp.line((1, cy - 1, CW - 2, cy - 1), fill=(255, 255, 255))
-    cp.line((1, cy, CW - 2, cy), fill=(255, 255, 255))
-    blend_line(cy + 1, 1, CW - 2, (0x3A, 0x3D, 0x46), 160)
-    cp.rounded_rectangle((0, 0, CW - 1, CH - 1), 6, outline=(0x4A, 0x4E, 0x58))
-    m = Image.new("L", (CW, CH))
-    ImageDraw.Draw(m).rounded_rectangle((0, 0, CW - 1, CH - 1), 6, fill=255)
-    out.paste(cap, (kx0, ky0), m)
-    d = ImageDraw.Draw(out)
-    d.text((cx, BIG_H - 6), str(v) if volume is not None else "", font=font(16), fill=COL_DIM, anchor="md")
+    # rechte Leiste wie deck.cpp (Big-Deck ab FW 43): drei PC-Tasten (Energie sparen, Neustarten, Herunterfahren),
+    # darunter das Lautstärke-Quadrat mit dem Wert in %
+    gap, bw = 14, BIG_SIDE_W - 12
+    bh = (BIG_H - bw - (3 + 2) * gap) // 3
+    bx = BIG_GRID_W + (BIG_SIDE_W - bw) // 2
+    cx = bx + bw // 2
+    for i, (col, txt) in enumerate((((0x50, 0x96, 0xFF), "Energie\nsparen"), ((0xF0, 0xA0, 0x30), "Neu-\nstarten"),
+                                    ((0xEB, 0x50, 0x50), "Herunter-\nfahren"))):
+        y = gap + i * (bh + gap)
+        d.rounded_rectangle((bx, y, bx + bw - 1, y + bh - 1), 14, fill=COL_TILE, outline=_mix(COL_TILE, col, 150 / 255),
+                            width=2)
+        sy = y + bh // 2 - 24
+        if i == 0:    # Mond: dicker offener Bogen
+            d.arc((cx - 17, sy - 17, cx + 16, sy + 16), 100, 350, fill=col, width=8)
+        elif i == 1:  # Pfeilkreis
+            d.arc((cx - 14, sy - 14, cx + 14, sy + 14), 30, 320, fill=col, width=5)
+            d.polygon([(cx + 8, sy - 18), (cx + 18, sy - 6), (cx + 4, sy - 4)], fill=col)
+        else:         # Ein/Aus-Symbol
+            d.arc((cx - 14, sy - 12, cx + 14, sy + 16), 300, 240, fill=col, width=5)
+            d.line((cx, sy - 18, cx, sy + 1), fill=col, width=5)
+        d.multiline_text((cx, y + bh // 2 + 26), txt, font=font(14), fill=COL_TEXT, anchor="mm", align="center")
+    vy = BIG_H - gap - bw
+    vcol = (0xEB, 0x50, 0x50) if muted else (0x2C, 0xF0, 0x86)  # rot, solange stumm
+    d.rounded_rectangle((bx, vy, bx + bw - 1, vy + bw - 1), 14, fill=COL_TILE, outline=_mix(COL_TILE, vcol, 150 / 255),
+                        width=2)
+    sx, sy = cx - 2, vy + bw // 2 - 14  # Lautsprecher
+    d.polygon([(sx - 11, sy - 5), (sx - 5, sy - 5), (sx + 3, sy - 12), (sx + 3, sy + 12), (sx - 5, sy + 5),
+               (sx - 11, sy + 5)], fill=COL_DIM)
+    for r in (7, 12):
+        d.arc((sx + 3 - r, sy - r, sx + 3 + r, sy + r), 300, 60, fill=COL_DIM, width=2)
+    v = "--" if volume is None else f"{max(0, min(100, int(volume)))}%"
+    d.text((cx, vy + bw // 2 + 16), v, font=font(18), fill=COL_TEXT, anchor="mm")
     if res:  # Rand einfarbig (Rand oben)
         for k, f in enumerate((1, .7, .4)):
             col = tuple(int(c * f) for c in res["colors"][2])
@@ -279,11 +247,11 @@ def _render_big(cfg, page, live, title, selected, accent, volume):
     return out
 
 
-def render(cfg, page, live=None, title=None, selected=None, accent=(183, 99, 203), volume=None):
+def render(cfg, page, live=None, title=None, selected=None, accent=(183, 99, 203), volume=None, muted=False):
     """Seite `page` als Bild (480x320, Big-Deck 1024x540). live: {platz: (icon oder None, text)} für Live-Kacheln
-    dieser Seite. selected: markierter Platz (nur in der App, Rahmen in der Akzentfarbe). volume: Big-Deck-Regler."""
+    dieser Seite. selected: markierter Platz (nur in der App, Rahmen in der Akzentfarbe). volume, muted: Lautstärke-Quadrat des Big-Decks."""
     if is_big(cfg):
-        return _render_big(cfg, page, live, title, selected, accent, volume)
+        return _render_big(cfg, page, live, title, selected, accent, volume, muted)
     t = theme.settings(cfg)
     res = theme.build(t) if t else None
     out = res["page_img"].resize((W, H), Image.BILINEAR) if res else Image.new("RGB", (W, H), COL_BG)

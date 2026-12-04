@@ -200,7 +200,7 @@ GROUPS = [
     ("Audio", ["volume", "audio_output", "audio_profile", "mic_mute"]),
     ("Soundboard", ["sound", "sound_stop_all"]),
     ("Info & Zeit", ["clock", "cpu", "ram", "stopwatch", "timer"]),
-    ("Smart Home", ["bosch"]),
+    ("Smart Home", ["bosch", "shelly"]),
     ("Streaming", ["obs"]),
     ("Deck", ["page"]),
 ]

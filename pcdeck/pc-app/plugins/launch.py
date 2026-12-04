@@ -183,7 +183,15 @@ class Launch(TileType):
                 time.sleep(0.15)
             if winctl.user32.GetForegroundWindow() != hwnd:
                 return False
-            winkeys.type_text(path + "\n")
+            winkeys.type_text(path)
+            # Entf: die automatische Ergänzung des Browsers löschen (sonst wird aus …channel_id=1 die schon
+            # besuchte …channel_id=110 geöffnet), dann Enter
+            time.sleep(0.15)
+            if winctl.user32.GetForegroundWindow() != hwnd:
+                return False
+            winkeys.send_combo(winkeys.parse_combo("Entf"))
+            time.sleep(0.05)
+            winkeys.send_combo(winkeys.parse_combo("Enter"))
             _last_same["hwnd"] = hwnd
             log.info("Öffne %s im aktiven Tab", path)
             return True

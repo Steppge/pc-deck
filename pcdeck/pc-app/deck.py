@@ -57,16 +57,18 @@ MAX_PAGES_NEW = 16     # ab Firmware FW_MANY_PAGES
 FW_MANY_PAGES = 39
 FW_TAPXY = 41  # ab hier meldet das Deck nach TAPXY 1 den Tipp-Ort in der Kachel (PRESS p i x y)
 FW_CORNERS = 42  # ab hier zeichnet das Deck Eck-Knöpfe (TILE/TSET mit Bit 1 im Icon-Feld)
+FW_MUTE = 43     # Big-Deck: MUTE 1/0 (Stumm-Symbol im Lautstärke-Quadrat), Tasten SYS SLEEP/RESTART/OFF
 COLS_RANGE = (2, 5)
 ROWS_RANGE = (1, 3)
-# Big-Deck (9"-Display mit ESP32-P4, 1024x600, Firmware im grblHAL-Display): größeres Raster, Lautstärke-Regler,
+# Big-Deck (9"-Display mit ESP32-P4, 1024x600, Firmware im grblHAL-Display): größeres Raster, rechts PC-Tasten und Lautstärke-Quadrat,
 # noch keine Designs und keine Firmware-Updates über die App
 BIG_W = 1024
 BIG_MODEL = "bigdeck"
 BIG_COLS_RANGE = (2, 6)
 BIG_ROWS_RANGE = (1, 4)
 BIG_FW_DESIGN = 38  # ab dieser Big-Deck-Firmware: Designs, Dimmen, Uhr im Ruhebild, Aufbau-Effekt
-BAUD = 921600
+BAUD = 921600  # native USB (Espressif) – dort ohne Bedeutung
+SERIAL_BAUDS = (460800, 921600)  # USB-Seriell-Chips (Big-Deck an CH340): Standard zuerst, die andere als Ersatz
 # USB-Seriell-Chips, die auf ESP32-Boards sitzen (Espressif, WCH CH340/CH343, Silabs CP210x, FTDI)
 ESP_VIDS = {0x303A, 0x1A86, 0x10C4, 0x0403}
 
@@ -187,6 +189,13 @@ class Config:
             hints[deck_id] = version
             self.save()
             return True
+
+    def serial_baud(self):
+        """Baudrate für Decks an USB-Seriell-Chips (Big-Deck, CH340): config.json "bigdeck_baud", Standard
+        460800 (ab 1.077; Test gegen Display-Hänger, vorher 921600). Die jeweils andere wird als Ersatz probiert."""
+        with self.lock:
+            v = self.data.get("bigdeck_baud")
+        return v if v in SERIAL_BAUDS else SERIAL_BAUDS[0]
 
     def deck_ports(self):
         """USB-Kennungen (hwid) der Ports, an denen schon einmal ein Deck war."""
@@ -316,14 +325,18 @@ def add_soundboard_pages(cfg):
 
 
 def add_smarthome_pages(cfg):
-    """Angehakte Bosch-Geräte (cfg["smarthome"]["devices"]) als Seite(n) „SmartHome“ anhängen, solange ein
-    Controller gekoppelt ist."""
+    """Angehakte Bosch-Geräte (cfg["smarthome"]["devices"], solange ein Controller gekoppelt ist) und Shellys
+    (cfg["smarthome"]["shelly"]) als Seite(n) „SmartHome“ anhängen."""
     cfg.setdefault("page_titles", {})
-    devs = (cfg.get("smarthome") or {}).get("devices") or []
-    if not devs or not boschshc.paired():
-        return cfg
+    sh = cfg.get("smarthome") or {}
+    devs = (sh.get("devices") or []) if boschshc.paired() else []
     tiles = [{"type": "bosch", "device": d["id"], "kind": d.get("kind"), "device_name": d.get("name", ""),
               "label": ""} for d in devs]
+    tiles += [{"type": "shelly", "host": d["host"], "gen": d.get("gen", 2), "kind": d.get("kind") or "switch",
+               "device_name": d.get("name") or d.get("model", "Shelly"), "label": ""}
+              for d in sh.get("shelly") or [] if d.get("host")]
+    if not tiles:
+        return cfg
     _append_pages(cfg, tiles, SMARTHOME_TITLE)
     return cfg
 
@@ -549,8 +562,9 @@ class DeckLink(threading.Thread):
 
     def __init__(self, manager, ser, port, deck_id, deck_hash, fw=1, theme_hash="none", width=480):
         super().__init__(daemon=True)
-        self.big = width == BIG_W     # Big-Deck: Lautstärke-Regler, ohne Designs und Firmware-Updates
+        self.big = width == BIG_W     # Big-Deck: PC-Tasten und Lautstärke-Quadrat, ohne Designs und Firmware-Updates
         self.vol_sent = None         # zuletzt ans Big-Deck geschickte Lautstärke
+        self.mute_sent = None        # zuletzt ans Big-Deck geschickter Stumm-Zustand (ab FW 43)
         self.next_vol = 0.0
         self.manager = manager
         self.ser = ser
@@ -564,8 +578,12 @@ class DeckLink(threading.Thread):
         self.visible_page = 0        # welche Seite das Deck gerade zeigt
         self.live_sent = {}          # (seite, kachel) -> zuletzt gesendeter Zustand
         self.live_errors = set()
+        self.live_out = queue.Queue()  # fertige Live-Bilder aus dem Live-Thread
+        self.live_queued = {}          # (seite, kachel) -> (generation, Zustand), der schon in live_out wartet
+        self.next_plus = 0.0
+        self.live_gen = 0              # erhöht bei jedem Neuzeichnen am Deck: ältere Bilder verwerfen
         self.soft_logged = False  # ERR bei Live-Bildern nur einmal ins Log
-        self.next_live = 0.0
+        self.next_live = self.next_plus = 0.0
         self.backlog = []            # PRESS/SHOW, die während einer Übertragung kamen
         self.manual_page = 0         # zuletzt selbst gewählte Seite (Ziel beim Zurückspringen)
         self.auto_active = False     # gerade auf einer Seite, die ein Programm ausgelöst hat
@@ -688,7 +706,7 @@ class DeckLink(threading.Thread):
                 return True
             if line.startswith("ERR"):
                 raise DeckRefused(f"Deck meldet Fehler bei '{text.split()[0]}': {line}")
-            if line.startswith(("PRESS ", "LONG ", "SHOW ", "DEL ", "MOVE ", "ROT", "KNOB", "VOL ")):
+            if line.startswith(("PRESS ", "LONG ", "SHOW ", "DEL ", "MOVE ", "ROT", "KNOB", "SYS ")):
                 self.backlog.append(line)  # nach der Übertragung abarbeiten
             elif collect is not None:
                 collect.append(line)
@@ -848,12 +866,13 @@ class DeckLink(threading.Thread):
             self._cmd(f"TSET {p} {i} {self._flag(icon, corner)} {label}")
         for k in gone + changed:
             self.live_sent.pop(k, None)  # Deck hat die Kachel neu gezeichnet
+            self.live_gen += 1  # schon gerechnete Bilder gehören evtl. zur alten Kachel
             self.live_view.pop(k, None)  # Abbild in der App: alter Live-Inhalt gehört nicht mehr hierher
         self._cmd(f"LHASH {digest}")
         self.deck_hash = digest
         self.on_deck = (grid, new)
         self.ghost = None
-        self.next_live = 0.0
+        self.next_live = self.next_plus = 0.0
         n = len(gone) + len(changed)
         self.manager.notify(f"{cfg['name']}: {n} Kachel{'n' if n != 1 else ''} aktualisiert")
         return True
@@ -883,10 +902,10 @@ class DeckLink(threading.Thread):
             self.visible_page = 0  # END zeigt Seite 0
             self.manual_page = 0
             self.auto_active = False
-        self.live_sent.clear()
+        self._live_reset()
         self.live_view.clear()
         self.ghost = None
-        self.next_live = 0.0
+        self.next_live = self.next_plus = 0.0
         self.titles_sent = {}  # BEGIN hat die Namen im Deck gelöscht
         self.manager.notify(f"{cfg['name']}: aktualisiert")
 
@@ -915,7 +934,7 @@ class DeckLink(threading.Thread):
             self._cmd("IMGEND", timeout=10)
         self._cmd(f"THEME {res['theme_line']}", timeout=10)
         self.theme_hash = res["hash"]
-        self.live_sent.clear()  # Deck hat die Seite neu gezeichnet
+        self._live_reset()  # Deck hat die Seite neu gezeichnet
         self.ghost = None
         self.manager.notify(f"{cfg['name']}: Design aktualisiert")
 
@@ -963,9 +982,9 @@ class DeckLink(threading.Thread):
                 # eigene Kennung: das Deck hat noch das alte Startbild, OK überträgt deshalb alles
                 self.theme_hash = "p" + res["hash"][1:]
                 self._cmd(f"THEME {self.theme_hash} {res['theme_line'].split(' ', 1)[1]}", timeout=10)
-        self.live_sent.clear()  # Deck hat die Seite neu gezeichnet
+        self._live_reset()  # Deck hat die Seite neu gezeichnet
         self.ghost = None
-        self.next_live = 0.0
+        self.next_live = self.next_plus = 0.0
 
     def _logo(self):
         """Logo-Text des Decks (Widmung, Name, TM) fürs Startbild – fest in der Firmware (ab FW 14),
@@ -988,44 +1007,87 @@ class DeckLink(threading.Thread):
         """Live-Kacheln bald neu abfragen (z. B. direkt nach einem Tipper)."""
         self.next_live = min(self.next_live, time.time() + delay)
 
-    def _live(self):
-        """Live-Kacheln der sichtbaren Seite abfragen und Änderungen ans Deck schicken."""
-        if self.fw < 2:
-            return
+    # Live-Kacheln: Abfragen (Drucker, Shelly, Bosch ... übers Netz, oft 0,2-1 s) und Bilder rechnen laufen im
+    # eigenen Thread (_live_loop). Die Verbindung schickt nur fertige Bilder (_live_send) und liest dazwischen
+    # sofort Tipper – vorher wartete ein Tipper, solange z. B. der Drucker antwortete.
+    def _live_loop(self):
+        while self.alive:
+            if time.time() < self.next_live or self.fw < 2:
+                time.sleep(0.03)
+                continue
+            self.next_live = time.time() + self.LIVE_INTERVAL
+            try:
+                self._live_poll()
+            except Exception:
+                log.exception("Fehler bei den Live-Kacheln")
+
+    def _live_poll(self):
+        """Im Live-Thread: Kacheln der sichtbaren Seite abfragen, geänderte zeichnen und in live_out legen."""
+        gen = self.live_gen
         cfg = self.manager.config.deck_view(self.deck_id)
-        if not cfg or self.visible_page >= len(cfg["pages"]):
-            return
         p = self.visible_page
+        if not cfg or p >= len(cfg["pages"]):
+            return
         for i, t in enumerate(cfg["pages"][p]):
-            if not t:
+            if not t or p != self.visible_page or gen != self.live_gen:
                 continue
             tt = plugin_api.get(t)
             if not tt.live:
                 continue
+            key = (p, i)
             ctx = plugin_api.PressContext(self.deck_id, p, i, self)
             try:
                 state = tt.poll(t, ctx)
-                if self.live_sent.get((p, i), object()) == state:
+                if self.live_sent.get(key, object()) == state or self.live_queued.get(key) == (gen, state):
                     continue
-                if (p, i) not in self.live_sent and state == tt.idle_state:
-                    self.live_sent[(p, i)] = state  # sieht aus wie im Flash – nichts zu senden
-                    continue
-                img, label = tt.render(t, state, ctx)
+                if key not in self.live_sent and state == tt.idle_state:
+                    item = (gen, key, state, None, None, None)  # sieht aus wie im Flash – nichts zu senden
+                else:
+                    img, label = tt.render(t, state, ctx)
+                    label = ascii_label(t.get("label") or label or "")
+                    text_only = t.get("text_only") or img is None
+                    raw = None if text_only else iconextract.to_rgb565(theme.deck_icon(img, cfg))
+                    item = (gen, key, state, None if t.get("text_only") else img, label, raw)
             except Exception:
                 if (p, i, tt.id) not in self.live_errors:
                     self.live_errors.add((p, i, tt.id))
                     log.exception("Fehler in Live-Kachel '%s'", tt.id)
                 continue
-            label = ascii_label(t.get("label") or label or "")
-            self.live_view[(p, i)] = (None if t.get("text_only") else img, label)  # fürs Abbild in der App
+            self.live_queued[key] = (gen, state)
+            self.live_out.put(item)
+
+    def _live_reset(self):
+        """Deck hat Seite/Kacheln neu gezeichnet: alles neu senden, schon gerechnete Bilder verwerfen."""
+        self.live_sent.clear()
+        self.live_gen += 1
+
+    def _live_send(self):
+        """Im Thread der Verbindung: ein fertiges Live-Bild schicken (True = es war eins da)."""
+        try:
+            gen, key, state, img, label, raw = self.live_out.get_nowait()
+        except queue.Empty:
+            return False
+        if self.live_queued.get(key) == (gen, state):
+            self.live_queued.pop(key, None)
+        if gen != self.live_gen or key[0] != self.visible_page or self.live_sent.get(key, object()) == state:
+            return True  # inzwischen neu gezeichnet, umgeblättert oder schon gesendet
+        if label is not None:
+            self.live_view[key] = (img, label)  # fürs Abbild in der App
             self.live_version += 1
-            if t.get("text_only") or img is None:
-                self._soft(f"UPD {p} {i} 0 {label}")
+            if raw is None:
+                self._soft(f"UPD {key[0]} {key[1]} 0 {label}")
             else:
-                raw = iconextract.to_rgb565(theme.deck_icon(img, cfg))
-                self._upd_icon(p, i, label, raw)
-            self.live_sent[(p, i)] = state  # auch bei ERR: nicht jede Sekunde neu versuchen
-        self._plus_tile(cfg, p)
+                self._upd_icon(key[0], key[1], label, raw)
+        self.live_sent[key] = state  # auch bei ERR: nicht jede Sekunde neu versuchen
+        return True
+
+    def _live(self):
+        """Plus-Kachel der sichtbaren Seite (schnell, bleibt im Thread der Verbindung)."""
+        if self.fw < 2:
+            return
+        cfg = self.manager.config.deck_view(self.deck_id)
+        if cfg and self.visible_page < len(cfg["pages"]):
+            self._plus_tile(cfg, self.visible_page)
 
     def _plus_tile(self, cfg, p):
         """Plus-Kachel: Programm im Vordergrund blass auf dem ersten freien Platz anbieten."""
@@ -1158,8 +1220,8 @@ class DeckLink(threading.Thread):
             self._cmd("PAGE 0")  # ältere Firmware: auf Seite 1 stellen, dann stimmen beide überein
             page = 0
         self.visible_page = self.manual_page = page
-        self.live_sent.clear()
-        self.next_live = 0.0
+        self._live_reset()
+        self.next_live = self.next_plus = 0.0
 
     def _send_printer(self):
         """Drucker-Seite für den Betrieb ohne App ans Deck (ab FW 38; nur Deck 2 nutzt sie)."""
@@ -1216,7 +1278,7 @@ class DeckLink(threading.Thread):
         self._cmd(f"PAGE {page}")
         self.prev_page = self.visible_page
         self.visible_page = page
-        self.live_sent.clear()  # Deck verwirft beim Seitenwechsel die Live-Kacheln
+        self._live_reset()  # Deck verwirft beim Seitenwechsel die Live-Kacheln
         self.ghost = None
         self.request_live_update(0)
 
@@ -1299,7 +1361,7 @@ class DeckLink(threading.Thread):
 
     def _locked(self, line):
         """PC gesperrt: Tipper, Löschen, Plus-Kachel und Drehknopf lösen nichts aus (nur Blättern am Deck)."""
-        if not line.startswith(("PRESS ", "LONG ", "DEL ", "MOVE ", "ROT", "KNOB", "VOL ")) or not winctl.is_locked():
+        if not line.startswith(("PRESS ", "LONG ", "DEL ", "MOVE ", "ROT", "KNOB", "SYS ")) or not winctl.is_locked():
             return False
         now = time.time()
         if now - self.locked_notice > 2.0:  # Hinweis höchstens alle 2 s (schnelles Drehen)
@@ -1311,10 +1373,12 @@ class DeckLink(threading.Thread):
     def _on_line(self, line):
         if self._locked(line):
             return
+        if line.startswith(("PRESS ", "LONG ", "SYS ")) and self.knob.cancel_shutdown():
+            return  # Countdown läuft: jeder Druck am Deck bricht nur ab
         if line.startswith(("ROT", "KNOB")):
             self._on_knob(line)
-        elif line.startswith("VOL "):
-            self._on_volume(line)
+        elif line.startswith("SYS "):
+            self._on_sys(line)
         elif line.startswith("SHOW "):
             try:
                 new = int(line.split()[1])
@@ -1323,7 +1387,7 @@ class DeckLink(threading.Thread):
                 self.visible_page = new
             except (ValueError, IndexError):
                 return
-            self.live_sent.clear()  # Deck hat die Live-Kacheln verworfen
+            self._live_reset()  # Deck hat die Live-Kacheln verworfen
             self.ghost = None
             self.request_live_update(0)
             # selbst geblättert: hat Vorrang bis zum nächsten Programmwechsel
@@ -1360,21 +1424,17 @@ class DeckLink(threading.Thread):
                 ctx.pos = pos
                 threading.Thread(target=self._press, args=(tile, ctx, long), daemon=True).start()
 
-    VOL_INTERVAL = 0.3  # so oft die Windows-Lautstärke fürs Big-Deck prüfen
+    SYS_ACTIONS = {"SLEEP": "sleep", "RESTART": "restart", "OFF": "off"}
 
-    def _on_volume(self, line):
-        """Big-Deck: Lautstärke-Regler gezogen -> Windows-Gesamtlautstärke setzen."""
-        try:
-            v = max(0, min(100, int(line.split()[1])))
-        except (ValueError, IndexError):
-            return
-        try:
-            winaudio.set_volume(v)
-        except OSError as e:
-            log.warning("Lautstärke vom Deck: %s", e)
-            return
-        self.vol_sent = v  # das Deck zeigt diesen Wert schon
-        self.next_vol = time.time() + self.VOL_INTERVAL
+    def _on_sys(self, line):
+        """Big-Deck (ab FW 43): Tasten Energie sparen / Neustarten / Herunterfahren (ohne Speichern).
+        Das Deck sendet erst nach 1 s Halten; hier läuft noch der 10-s-Countdown, jeder Druck bricht ab."""
+        kind = self.SYS_ACTIONS.get(line[4:].strip().upper())
+        if kind:
+            log.info("Big-Deck: %s", line)
+            self.knob.start_countdown(kind)
+
+    VOL_INTERVAL = 0.3  # so oft die Windows-Lautstärke fürs Big-Deck prüfen
 
     def _sync_volume(self):
         """Big-Deck: Windows-Lautstärke ans Deck, wenn sie sich geändert hat (und einmal nach dem Verbinden)."""
@@ -1382,10 +1442,15 @@ class DeckLink(threading.Thread):
             return
         self.next_vol = time.time() + self.VOL_INTERVAL
         res = winaudio.volume()
-        if res is None or res[0] == self.vol_sent:
+        if res is None:
             return
-        self._soft(f"VOL {res[0]}")
-        self.vol_sent = res[0]
+        if res[0] != self.vol_sent:
+            self._soft(f"VOL {res[0]}")
+            self.vol_sent = res[0]
+        muted = bool(res[1])
+        if self.fw >= FW_MUTE and muted != self.mute_sent:  # rotes Stumm-Symbol im Lautstärke-Quadrat
+            self._soft(f"MUTE {int(muted)}")
+            self.mute_sent = muted
 
     def _delete_tile(self, p, i):
         """Am Deck nach Sicherheitsabfrage gelöscht: Kachel entfernen (vorher Sicherung)."""
@@ -1492,6 +1557,7 @@ class DeckLink(threading.Thread):
             self._send_printer_safe()
             self._firmware_hint()
             self._wifi_diag()
+            threading.Thread(target=self._live_loop, daemon=True, name=f"live-{self.deck_id}").start()
             while self.alive:
                 try:
                     job, arg = self.jobs.get_nowait()
@@ -1543,12 +1609,13 @@ class DeckLink(threading.Thread):
                     self._knob_press(p, "press")
                 if self.fw >= 27 and time.time() >= self.next_time:
                     self._send_time()
-                if time.time() >= self.next_live:
-                    self.next_live = time.time() + self.LIVE_INTERVAL
+                if time.time() >= self.next_plus:
+                    self.next_plus = time.time() + self.LIVE_INTERVAL
                     self._live()
+                sent = self._live_send()
                 self._grab_osd()
                 self._sync_volume()
-                line = self._readline(0.05)
+                line = self._readline(0.005 if sent else 0.05)  # noch Bilder da: gleich weiter
                 if line:
                     self._on_line(line)
         except (serial.SerialException, OSError) as e:
@@ -1653,10 +1720,27 @@ class DeckManager(threading.Thread):
         if not on:
             self.rescan.set()
 
-    def _probe(self, port, tries=4):
+    def _bauds(self, p):
+        """Baudraten zum Probieren: native USB nur eine, USB-Seriell-Chips erst die eingestellte, dann die andere."""
+        if p.vid == 0x303A:
+            return (BAUD,)
+        first = self.config.serial_baud()
+        return (first,) + tuple(b for b in SERIAL_BAUDS if b != first)
+
+    def _probe_bauds(self, p, tries):
+        """Wie _probe, aber über alle Baudraten (je Rate höchstens 2 Versuche, wenn es mehrere gibt)."""
+        bauds = self._bauds(p)
+        res = False
+        for b in bauds:
+            res = self._probe(p.device, tries if len(bauds) == 1 else min(tries, 2), b)
+            if res is None or res:
+                return res
+        return res
+
+    def _probe(self, port, tries=4, baud=BAUD):
         ser = serial.Serial()
         ser.port = port
-        ser.baudrate = BAUD
+        ser.baudrate = baud
         ser.timeout = 0.3
         ser.write_timeout = 2
         ser.dtr = False   # verhindert Reset beim Öffnen (Auto-Reset-Schaltung)
@@ -1701,7 +1785,7 @@ class DeckManager(threading.Thread):
                 return
             key = (p.device, p.hwid)
             known = self._known(p)
-            res = self._probe(p.device, 4 if known and self.fails.get(key, 0) < self.KNOWN_TRIES else 1)
+            res = self._probe_bauds(p, 4 if known and self.fails.get(key, 0) < self.KNOWN_TRIES else 1)
             if res is False:
                 with self.lock:
                     n = self.fails[key] = self.fails.get(key, 0) + 1
@@ -1738,6 +1822,8 @@ class DeckManager(threading.Thread):
                 self.busy_ports.add(p.device)
             self.config.add_deck_port(p.hwid)
             link.start()
+            if p.vid != 0x303A:
+                log.info("%s: %d Baud", p.device, ser.baudrate)
             self.notify(f"{cfg['name']} verbunden ({p.device})")
 
     def scan_wlan(self):
